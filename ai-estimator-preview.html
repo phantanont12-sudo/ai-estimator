@@ -1,0 +1,605 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AI ถอดแบบประมาณการอัตโนมัติ | ช.1 พัน.52</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📐</text></svg>">
+  <link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.9/babel.min.js"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: 'Sarabun', sans-serif; background: #0f172a; color: #e2e8f0; min-height: 100vh; }
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: #1e293b; }
+    ::-webkit-scrollbar-thumb { background: #475569; border-radius: 3px; }
+    input, select, textarea { font-family: 'Sarabun', sans-serif; }
+    input[type=number]::-webkit-inner-spin-button { opacity: 0.3; }
+    @keyframes pulse { 0%,100% { opacity:1; } 50% { opacity:.5; } }
+    @keyframes slideUp { from { opacity:0; transform:translateY(20px); } to { opacity:1; transform:translateY(0); } }
+    .animate-in { animation: slideUp 0.4s ease-out; }
+    @media print {
+      body { background: #fff; color: #000; }
+      .no-print { display: none !important; }
+      .print-only { display: block !important; }
+    }
+  </style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useCallback, useRef, useEffect } = React;
+
+// ============ FACTOR F DATA (ตาราง 6: ล่วงหน้า 5% / ประกัน 5%) ============
+const FF = [
+  {c:0.5,f:1.3052},{c:1,f:1.3028},{c:2,f:1.3013},{c:5,f:1.2981},{c:10,f:1.2921},
+  {c:15,f:1.2572},{c:20,f:1.2496},{c:25,f:1.2226},{c:30,f:1.2142},{c:40,f:1.2138},
+  {c:50,f:1.2137},{c:60,f:1.2039},{c:70,f:1.2028},{c:80,f:1.2028},{c:90,f:1.2027},
+  {c:100,f:1.2027},{c:150,f:1.2000},{c:200,f:1.1999},{c:250,f:1.1989},{c:300,f:1.1928},
+  {c:350,f:1.1843},{c:400,f:1.1835},{c:500,f:1.1830},{c:501,f:1.1765}
+];
+
+function getFF(m){
+  if(m<=FF[0].c)return FF[0].f;
+  if(m>=FF[FF.length-1].c)return FF[FF.length-1].f;
+  for(let i=0;i<FF.length-1;i++){
+    if(m>=FF[i].c&&m<=FF[i+1].c){
+      const r=(m-FF[i].c)/(FF[i+1].c-FF[i].c);
+      return +(FF[i].f+(FF[i+1].f-FF[i].f)*r).toFixed(4);
+    }
+  }
+  return 1.2;
+}
+
+const fmt=n=>(n||0).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});
+
+const PROMPT=`You are a Thai construction quantity surveyor. Analyze the uploaded construction drawings and extract ALL work items.
+
+RESPOND IN THIS EXACT JSON FORMAT ONLY (no markdown, no backticks):
+{
+  "projectName": "ชื่อโครงการ",
+  "buildingArea": 0,
+  "buildingDimensions": "กว้าง x ยาว ม.",
+  "buildingType": "ประเภทอาคาร",
+  "floors": 1,
+  "categories": [
+    {
+      "name": "งานโครงสร้าง",
+      "icon": "🏗️",
+      "items": [
+        {"desc": "รายละเอียดงาน", "unit": "หน่วย", "qty": 0, "matPrice": 0, "labPrice": 0}
+      ]
+    }
+  ]
+}
+
+RULES:
+- Extract dimensions from drawings to calculate quantities
+- Use 5 categories: งานโครงสร้าง(🏗️), งานสถาปัตยกรรม(🏛️), งานระบบไฟฟ้า(⚡), งานระบบสุขาภิบาล(🚿), งานอื่นๆ(📦)
+- Estimate realistic Thai market prices for materials (matPrice) and labor (labPrice) per unit
+- Include ALL items: foundations, columns, beams, slabs, walls, roof, doors, windows, paint, electrical, plumbing
+- Units: ลบ.ม., ตร.ม., ม., กก., ตัน, ต้น, ชุด, จุด, แห่ง, ดวง, LS
+- qty, matPrice, labPrice must be numbers
+- Be thorough (40-70 line items for a house)
+- ONLY OUTPUT JSON`;
+
+// ============ MAIN APP ============
+function App() {
+  const [page, setPage] = useState("upload");
+  const [apiKey, setApiKey] = useState(() => {
+    try { return localStorage.getItem("anth_key") || ""; } catch { return ""; }
+  });
+  const [proxyUrl, setProxyUrl] = useState(() => {
+    try { return localStorage.getItem("proxy_url") || ""; } catch { return ""; }
+  });
+  const [files, setFiles] = useState([]);
+  const [previews, setPreviews] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [progress, setProgress] = useState("");
+  const [result, setResult] = useState(null);
+  const [editMode, setEditMode] = useState(false);
+  const [error, setError] = useState(null);
+  const [showSettings, setShowSettings] = useState(false);
+  const [expandedCats, setExpandedCats] = useState({});
+  const fileRef = useRef();
+
+  const saveSettings = () => {
+    try {
+      localStorage.setItem("anth_key", apiKey);
+      localStorage.setItem("proxy_url", proxyUrl);
+    } catch {}
+    setShowSettings(false);
+  };
+
+  const handleFiles = useCallback((inputFiles) => {
+    const newFiles = Array.from(inputFiles);
+    setFiles(p => [...p, ...newFiles]);
+    newFiles.forEach(f => {
+      if (f.type === "application/pdf") {
+        setPreviews(p => [...p, { type:"pdf", name:f.name }]);
+      } else {
+        const r = new FileReader();
+        r.onload = ev => setPreviews(p => [...p, { type:"img", name:f.name, url:ev.target.result }]);
+        r.readAsDataURL(f);
+      }
+    });
+  }, []);
+
+  const removeFile = i => {
+    setFiles(p => p.filter((_,j)=>j!==i));
+    setPreviews(p => p.filter((_,j)=>j!==i));
+  };
+
+  const analyze = async () => {
+    if (!apiKey && !proxyUrl) { setShowSettings(true); return; }
+    setLoading(true); setError(null);
+    setProgress("กำลังแปลงไฟล์...");
+    try {
+      const contents = [];
+      for (const f of files) {
+        const b64 = await new Promise((res,rej)=>{
+          const r=new FileReader();
+          r.onload=()=>res(r.result.split(",")[1]);
+          r.onerror=()=>rej("อ่านไฟล์ไม่ได้");
+          r.readAsDataURL(f);
+        });
+        if (f.type==="application/pdf") {
+          contents.push({type:"document",source:{type:"base64",media_type:"application/pdf",data:b64}});
+        } else {
+          contents.push({type:"image",source:{type:"base64",media_type:f.type||"image/jpeg",data:b64}});
+        }
+      }
+      contents.push({type:"text",text:"วิเคราะห์แบบก่อสร้างนี้และถอดแบบ BOQ ครบทุกหมวดงาน พร้อมประมาณราคาวัสดุและค่าแรง"});
+
+      setProgress("🤖 AI กำลังวิเคราะห์แบบก่อสร้าง...");
+
+      const endpoint = proxyUrl || "https://api.anthropic.com/v1/messages";
+      const headers = { "Content-Type":"application/json" };
+      if (apiKey) {
+        headers["x-api-key"] = apiKey;
+        headers["anthropic-version"] = "2023-06-01";
+        headers["anthropic-dangerous-direct-browser-access"] = "true";
+      }
+
+      const resp = await fetch(endpoint, {
+        method:"POST", headers,
+        body: JSON.stringify({
+          model:"claude-sonnet-4-20250514",
+          max_tokens:8000,
+          system:PROMPT,
+          messages:[{role:"user",content:contents}]
+        })
+      });
+
+      if (!resp.ok) {
+        const errBody = await resp.text();
+        throw new Error(`API Error ${resp.status}: ${errBody.slice(0,200)}`);
+      }
+
+      const data = await resp.json();
+      const text = data.content?.map(c=>c.text||"").join("")||"";
+      setProgress("กำลังประมวลผล...");
+
+      let jsonStr = text.replace(/```json|```/g,"").trim();
+      // Try to find JSON in the response
+      const jsonMatch = jsonStr.match(/\{[\s\S]*\}/);
+      if (jsonMatch) jsonStr = jsonMatch[0];
+
+      const parsed = JSON.parse(jsonStr);
+      if (!parsed.categories) throw new Error("รูปแบบข้อมูลไม่ถูกต้อง");
+
+      // Calculate totals
+      parsed.categories.forEach(cat=>{
+        cat.items.forEach(it=>{
+          it.qty=Number(it.qty)||0;
+          it.matPrice=Number(it.matPrice)||0;
+          it.labPrice=Number(it.labPrice)||0;
+          it.total=it.qty*(it.matPrice+it.labPrice);
+        });
+        cat.subtotal=cat.items.reduce((s,it)=>s+it.total,0);
+      });
+      parsed.directCost=parsed.categories.reduce((s,c)=>s+c.subtotal,0);
+      parsed.factorF=getFF(parsed.directCost/1000000);
+      parsed.grandTotal=parsed.directCost*parsed.factorF;
+
+      // Expand all categories by default
+      const exp = {};
+      parsed.categories.forEach((_,i)=>exp[i]=true);
+      setExpandedCats(exp);
+      setResult(parsed);
+      setPage("result");
+    } catch(err) {
+      setError(err.message);
+    }
+    setLoading(false); setProgress("");
+  };
+
+  const recalc = d => {
+    d.categories.forEach(cat=>{
+      cat.items.forEach(it=>{it.total=it.qty*(it.matPrice+it.labPrice);});
+      cat.subtotal=cat.items.reduce((s,it)=>s+it.total,0);
+    });
+    d.directCost=d.categories.reduce((s,c)=>s+c.subtotal,0);
+    d.factorF=getFF(d.directCost/1000000);
+    d.grandTotal=d.directCost*d.factorF;
+    setResult({...d});
+  };
+
+  const updateItem=(ci,ii,field,val)=>{
+    const d={...result};
+    d.categories[ci].items[ii][field]=field==="desc"||field==="unit"?val:(parseFloat(val)||0);
+    recalc(d);
+  };
+
+  const addItem=ci=>{
+    const d={...result};
+    d.categories[ci].items.push({desc:"",unit:"ตร.ม.",qty:0,matPrice:0,labPrice:0,total:0});
+    recalc(d);
+  };
+
+  const removeItem=(ci,ii)=>{
+    const d={...result};
+    d.categories[ci].items.splice(ii,1);
+    recalc(d);
+  };
+
+  const toggleCat=i=>setExpandedCats(p=>({...p,[i]:!p[i]}));
+
+  const exportCSV = () => {
+    if(!result)return;
+    let csv="\uFEFF";
+    csv+="แบบ ปร.4 - ใบแจ้งปริมาณงานและราคา\n";
+    csv+=`โครงการ: ${result.projectName||""}\n\n`;
+    csv+="ลำดับ,รายการ,หน่วย,ปริมาณ,ค่าวัสดุ/หน่วย,ค่าแรง/หน่วย,รวม (บาท)\n";
+    let n=1;
+    result.categories.forEach(cat=>{
+      csv+=`,${cat.name},,,,,,\n`;
+      cat.items.forEach(it=>{
+        csv+=`${n},"${it.desc}",${it.unit},${it.qty},${it.matPrice},${it.labPrice},${it.total.toFixed(2)}\n`;
+        n++;
+      });
+      csv+=`,"รวม ${cat.name}",,,,,,${cat.subtotal.toFixed(2)}\n`;
+    });
+    csv+=`\n,"รวมค่างานต้นทุน (Direct Cost)",,,,,,${result.directCost.toFixed(2)}\n`;
+    csv+=`,"Factor F",,,,,,${result.factorF}\n`;
+    csv+=`,"ค่าใช้จ่ายทางอ้อม (Indirect Cost)",,,,,,${(result.grandTotal-result.directCost).toFixed(2)}\n`;
+    csv+=`,"ราคากลางรวมทั้งสิ้น",,,,,,${result.grandTotal.toFixed(2)}\n`;
+    const blob=new Blob([csv],{type:"text/csv;charset=utf-8"});
+    const a=document.createElement("a");
+    a.href=URL.createObjectURL(blob);
+    a.download=`ปร4_${result.projectName||"BOQ"}.csv`;
+    a.click();
+  };
+
+  const resetAll = () => {
+    setPage("upload"); setResult(null); setFiles([]); setPreviews([]);
+    setEditMode(false); setError(null);
+  };
+
+  // ============ RENDER ============
+  return (
+    <div>
+      {/* HEADER */}
+      <header style={S.header}>
+        <div style={S.headerInner}>
+          <div style={{display:"flex",alignItems:"center",gap:12,flex:1}}>
+            <div style={{fontSize:30}}>📐</div>
+            <div>
+              <h1 style={S.title}>AI ถอดแบบประมาณการ</h1>
+              <p style={S.subtitle}>อัปโหลดแบบก่อสร้าง → AI วิเคราะห์ → ราคากลาง ปร.4/5/6</p>
+            </div>
+          </div>
+          <button onClick={()=>setShowSettings(!showSettings)} style={S.settingsBtn} className="no-print">
+            ⚙️ ตั้งค่า
+          </button>
+        </div>
+
+        {result && (
+          <div style={S.statsBar} className="animate-in">
+            <div style={S.statBox}>
+              <span style={S.statLbl}>ค่างานต้นทุน</span>
+              <span style={S.statNum}>{fmt(result.directCost)}</span>
+            </div>
+            <div style={S.statBox}>
+              <span style={S.statLbl}>Factor F</span>
+              <span style={S.statNum}>{result.factorF.toFixed(4)}</span>
+            </div>
+            <div style={{...S.statBox,...S.statHL}}>
+              <span style={S.statLbl}>ราคากลาง</span>
+              <span style={{...S.statNum,fontSize:18,color:"#fbbf24"}}>{fmt(result.grandTotal)}</span>
+            </div>
+          </div>
+        )}
+      </header>
+
+      {/* SETTINGS MODAL */}
+      {showSettings && (
+        <div style={S.modal} className="no-print">
+          <div style={S.modalBox}>
+            <h3 style={{margin:"0 0 12px",fontSize:16}}>⚙️ ตั้งค่า API</h3>
+            <div style={{marginBottom:12}}>
+              <label style={S.label}>Anthropic API Key</label>
+              <input type="password" value={apiKey} onChange={e=>setApiKey(e.target.value)}
+                placeholder="sk-ant-..." style={S.input} />
+              <p style={S.hint}>สมัครได้ที่ <a href="https://console.anthropic.com" target="_blank" style={{color:"#60a5fa"}}>console.anthropic.com</a></p>
+            </div>
+            <div style={{marginBottom:12}}>
+              <label style={S.label}>Proxy URL (ถ้ามี)</label>
+              <input value={proxyUrl} onChange={e=>setProxyUrl(e.target.value)}
+                placeholder="https://your-proxy.workers.dev/v1/messages" style={S.input} />
+              <p style={S.hint}>ใช้กรณี deploy Cloudflare Worker เป็น proxy</p>
+            </div>
+            <div style={{display:"flex",gap:8}}>
+              <button onClick={saveSettings} style={S.primaryBtn}>💾 บันทึก</button>
+              <button onClick={()=>setShowSettings(false)} style={S.ghostBtn}>ยกเลิก</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===== UPLOAD PAGE ===== */}
+      {page==="upload" && (
+        <main style={S.main}>
+          <div style={S.card} className="animate-in">
+            <div style={S.dropZone}
+              onClick={()=>fileRef.current?.click()}
+              onDragOver={e=>{e.preventDefault();e.currentTarget.style.borderColor="#3b82f6";}}
+              onDragLeave={e=>{e.currentTarget.style.borderColor="#334155";}}
+              onDrop={e=>{e.preventDefault();e.currentTarget.style.borderColor="#334155";if(e.dataTransfer.files.length)handleFiles(e.dataTransfer.files);}}>
+              <div style={{fontSize:52,marginBottom:8}}>📄</div>
+              <p style={{fontSize:16,fontWeight:600,marginBottom:4}}>ลากไฟล์มาวาง หรือกดเลือกไฟล์</p>
+              <p style={{fontSize:13,color:"#64748b"}}>รองรับ PDF และรูปภาพ (JPG, PNG) — หลายไฟล์ได้</p>
+              <input ref={fileRef} type="file" accept=".pdf,.jpg,.jpeg,.png,.webp" multiple
+                onChange={e=>handleFiles(e.target.files)} style={{display:"none"}} />
+            </div>
+
+            {previews.length>0 && (
+              <div style={S.previewRow}>
+                {previews.map((p,i)=>(
+                  <div key={i} style={S.prevCard}>
+                    {p.type==="img"
+                      ? <img src={p.url} style={S.prevImg} alt="" />
+                      : <div style={S.prevPdf}>PDF</div>
+                    }
+                    <button onClick={()=>removeFile(i)} style={S.prevDel}>✕</button>
+                    <div style={S.prevName}>{p.name}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {previews.length>0 && (
+              <button onClick={analyze} disabled={loading}
+                style={loading?{...S.primaryBtnFull,opacity:.6,cursor:"wait"}:S.primaryBtnFull}>
+                {loading
+                  ? <span style={{animation:"pulse 1.5s infinite"}}>{progress}</span>
+                  : <span>🤖 วิเคราะห์แบบด้วย AI ({files.length} ไฟล์)</span>
+                }
+              </button>
+            )}
+
+            {error && <div style={S.errBox}>❌ {error}</div>}
+          </div>
+
+          {/* How it works */}
+          <div style={{...S.card,marginTop:16}} className="animate-in">
+            <h3 style={{fontSize:14,fontWeight:600,marginBottom:12}}>ขั้นตอนการทำงาน</h3>
+            <div style={S.stepsRow}>
+              {[
+                {i:"📄",t:"อัปโหลดแบบ",d:"PDF / รูปภาพ"},
+                {i:"🤖",t:"AI วิเคราะห์",d:"ถอดปริมาณ+ราคา อัตโนมัติ"},
+                {i:"✏️",t:"ตรวจสอบ/แก้ไข",d:"ปรับราคาตามท้องถิ่น"},
+                {i:"📊",t:"ราคากลาง",d:"ปร.4/5/6 + ส่งออก CSV"},
+              ].map((s,idx)=>(
+                <div key={idx} style={S.stepBox}>
+                  <div style={{fontSize:28}}>{s.i}</div>
+                  <div style={{fontSize:13,fontWeight:600}}>{s.t}</div>
+                  <div style={{fontSize:11,color:"#64748b"}}>{s.d}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div style={{...S.card,marginTop:16,fontSize:12,color:"#64748b"}} className="animate-in">
+            <p style={{marginBottom:6}}>💡 <strong>เคล็ดลับ:</strong> อัปโหลดแบบหลายแผ่นจะให้ผลแม่นยำขึ้น เช่น แปลนพื้น + รูปตัด + แบบโครงสร้าง + แบบไฟฟ้า + แบบสุขาภิบาล</p>
+            <p>📎 อ้างอิง: หลักเกณฑ์คำนวณราคากลางงานก่อสร้างอาคาร (ปรับปรุง มิ.ย. 2563) — Factor F ตาราง 6</p>
+          </div>
+        </main>
+      )}
+
+      {/* ===== RESULT PAGE ===== */}
+      {page==="result" && result && (
+        <main style={S.main}>
+          {/* Toolbar */}
+          <div style={S.toolbar} className="no-print">
+            <button onClick={resetAll} style={S.toolBtn}>← แบบใหม่</button>
+            <div style={{flex:1}}/>
+            <button onClick={()=>setEditMode(!editMode)}
+              style={editMode?{...S.toolBtn,background:"#1e3a5f",borderColor:"#3b82f6",color:"#60a5fa"}:S.toolBtn}>
+              {editMode?"✓ เสร็จแก้ไข":"✏️ แก้ไขราคา"}
+            </button>
+            <button onClick={exportCSV} style={S.toolBtn}>📥 CSV</button>
+            <button onClick={()=>window.print()} style={S.toolBtn}>🖨️ พิมพ์</button>
+          </div>
+
+          {/* Project info */}
+          <div style={S.infoBar} className="animate-in">
+            <strong style={{fontSize:15}}>{result.projectName||"โครงการ"}</strong>
+            {result.buildingArea>0&&<span>📐 {result.buildingArea} ตร.ม.</span>}
+            {result.buildingDimensions&&<span>📏 {result.buildingDimensions}</span>}
+            {result.buildingType&&<span>🏠 {result.buildingType}</span>}
+            {result.floors&&<span>{result.floors} ชั้น</span>}
+          </div>
+
+          {/* BOQ Categories */}
+          {result.categories.map((cat,ci)=>(
+            <div key={ci} style={S.catCard} className="animate-in">
+              <div style={S.catHead} onClick={()=>toggleCat(ci)}>
+                <span style={{fontSize:20}}>{cat.icon||"📦"}</span>
+                <span style={{flex:1,fontWeight:600,fontSize:14}}>{cat.name}</span>
+                <span style={{fontSize:12,color:"#64748b"}}>{cat.items.length} รายการ</span>
+                <span style={S.catAmount}>{fmt(cat.subtotal)}</span>
+                <span style={{fontSize:11,color:"#64748b",transition:"transform .2s",transform:expandedCats[ci]?"rotate(90deg)":"rotate(0)"}}>▸</span>
+              </div>
+
+              {expandedCats[ci] && (
+                <div>
+                  <div style={{overflowX:"auto"}}>
+                    <table style={S.tbl}>
+                      <thead>
+                        <tr>
+                          <th style={{...S.tH,width:30}}>#</th>
+                          <th style={{...S.tH,minWidth:180,textAlign:"left"}}>รายการ</th>
+                          <th style={{...S.tH,width:55}}>หน่วย</th>
+                          <th style={{...S.tH,width:65}}>ปริมาณ</th>
+                          <th style={{...S.tH,width:80}}>ค่าวัสดุ</th>
+                          <th style={{...S.tH,width:80}}>ค่าแรง</th>
+                          <th style={{...S.tH,width:95}}>รวม (บาท)</th>
+                          {editMode&&<th style={{...S.tH,width:28}}></th>}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {cat.items.map((it,ii)=>(
+                          <tr key={ii} style={S.tR}>
+                            <td style={S.tC}>{ii+1}</td>
+                            <td style={S.tL}>{editMode?<input value={it.desc} onChange={e=>updateItem(ci,ii,"desc",e.target.value)} style={S.cI}/>:it.desc}</td>
+                            <td style={S.tC}>{editMode?<input value={it.unit} onChange={e=>updateItem(ci,ii,"unit",e.target.value)} style={{...S.cIS,textAlign:"center"}}/>:it.unit}</td>
+                            <td style={S.tR2}>{editMode?<input type="number" value={it.qty||""} onChange={e=>updateItem(ci,ii,"qty",e.target.value)} style={S.cIS}/>:it.qty.toLocaleString()}</td>
+                            <td style={S.tR2}>{editMode?<input type="number" value={it.matPrice||""} onChange={e=>updateItem(ci,ii,"matPrice",e.target.value)} style={S.cIS}/>:fmt(it.matPrice)}</td>
+                            <td style={S.tR2}>{editMode?<input type="number" value={it.labPrice||""} onChange={e=>updateItem(ci,ii,"labPrice",e.target.value)} style={S.cIS}/>:fmt(it.labPrice)}</td>
+                            <td style={{...S.tR2,fontWeight:600,color:"#fbbf24"}}>{fmt(it.total)}</td>
+                            {editMode&&<td style={S.tC}><button onClick={()=>removeItem(ci,ii)} style={S.xBtn}>✕</button></td>}
+                          </tr>
+                        ))}
+                      </tbody>
+                      <tfoot>
+                        <tr style={{background:"rgba(251,191,36,0.05)",borderTop:"2px solid #334155"}}>
+                          <td colSpan={6} style={{padding:"8px 10px",textAlign:"right",fontWeight:600,fontSize:12}}>รวม {cat.name}</td>
+                          <td style={{padding:"8px 10px",textAlign:"right",fontWeight:700,color:"#fbbf24",fontSize:13}}>{fmt(cat.subtotal)}</td>
+                          {editMode&&<td></td>}
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
+                  {editMode&&<button onClick={()=>addItem(ci)} style={S.addBtn}>+ เพิ่มรายการ</button>}
+                </div>
+              )}
+            </div>
+          ))}
+
+          {/* SUMMARY (ปร.5/6) */}
+          <div style={S.summaryCard} className="animate-in">
+            <h3 style={{margin:"0 0 16px",fontSize:16,fontWeight:700}}>📊 สรุปราคากลาง (ปร.5 / ปร.6)</h3>
+            <div style={S.sumGrid}>
+              {result.categories.map((c,i)=>(
+                <div key={i} style={S.sumRow}>
+                  <span>{c.icon} {c.name} ({c.items.length} รายการ)</span>
+                  <span style={{fontWeight:500,fontVariantNumeric:"tabular-nums"}}>{fmt(c.subtotal)}</span>
+                </div>
+              ))}
+              <div style={S.divider}/>
+              <div style={{...S.sumRow,fontWeight:700,fontSize:14}}>
+                <span>💰 รวมค่างานต้นทุน (Direct Cost)</span>
+                <span>{fmt(result.directCost)}</span>
+              </div>
+              <div style={S.sumRow}>
+                <span>ค่า Factor F (ล่วงหน้า 5% / ประกัน 5% / ดบ.5%)</span>
+                <span style={{fontWeight:700,color:"#60a5fa",fontSize:16}}>× {result.factorF.toFixed(4)}</span>
+              </div>
+              <div style={S.sumRow}>
+                <span>ค่าใช้จ่ายทางอ้อม (Indirect Cost)</span>
+                <span>{fmt(result.grandTotal-result.directCost)}</span>
+              </div>
+            </div>
+
+            <div style={S.grandBox}>
+              <div style={{fontSize:13,opacity:.8}}>ราคากลางรวมทั้งสิ้น</div>
+              <div style={{fontSize:28,fontWeight:800,letterSpacing:.5}}>{fmt(result.grandTotal)} บาท</div>
+              <div style={{fontSize:12,opacity:.65}}>({fmt(result.grandTotal/1000000)} ล้านบาท)</div>
+            </div>
+
+            <div style={S.formulaBox}>
+              <div>สูตร: ราคากลาง = ค่างานต้นทุน × Factor F</div>
+              <div>= {fmt(result.directCost)} × {result.factorF.toFixed(4)} = <strong>{fmt(result.grandTotal)} บาท</strong></div>
+              <div style={{marginTop:6,opacity:.6}}>Factor F interpolation ตามตาราง Factor F งานก่อสร้างอาคาร (ปรับปรุง มิ.ย. 2563)</div>
+            </div>
+          </div>
+
+          <div style={S.disclaimer}>
+            ⚠️ ราคาวัสดุและค่าแรงเป็นค่าประมาณจาก AI — ควรตรวจทานและปรับตามราคาท้องถิ่น ณ วันที่คำนวณจริง
+          </div>
+        </main>
+      )}
+
+      {/* FOOTER */}
+      <footer style={S.footer} className="no-print">
+        อ้างอิง: หลักเกณฑ์การคำนวณราคากลางงานก่อสร้างอาคาร — คณะกรรมการราคากลางฯ (ปรับปรุง มิ.ย. 2563)
+      </footer>
+    </div>
+  );
+}
+
+// ============ STYLES ============
+const S = {
+  header:{background:"linear-gradient(135deg,#0c2340,#1e3a5f)",padding:"14px 20px",borderBottom:"3px solid #f59e0b"},
+  headerInner:{display:"flex",alignItems:"center",gap:12,flexWrap:"wrap"},
+  title:{margin:0,fontSize:20,fontWeight:800,color:"#fbbf24"},
+  subtitle:{margin:0,fontSize:12,color:"#94a3b8"},
+  settingsBtn:{background:"rgba(255,255,255,.08)",border:"1px solid rgba(255,255,255,.15)",color:"#cbd5e1",padding:"6px 14px",borderRadius:6,cursor:"pointer",fontSize:13,fontWeight:500},
+  statsBar:{display:"flex",gap:8,marginTop:10,flexWrap:"wrap"},
+  statBox:{background:"rgba(255,255,255,.06)",borderRadius:8,padding:"6px 14px",minWidth:110},
+  statHL:{background:"rgba(251,191,36,.12)",border:"1px solid rgba(251,191,36,.3)"},
+  statLbl:{display:"block",fontSize:10,color:"#94a3b8"},
+  statNum:{fontSize:14,fontWeight:700,fontVariantNumeric:"tabular-nums"},
+  main:{padding:"16px 20px",maxWidth:960,margin:"0 auto"},
+  card:{background:"#1e293b",borderRadius:12,padding:20,border:"1px solid #334155"},
+  dropZone:{border:"2px dashed #334155",borderRadius:10,padding:"36px 20px",textAlign:"center",cursor:"pointer",transition:"border-color .3s",background:"rgba(0,0,0,.2)"},
+  previewRow:{display:"flex",gap:8,flexWrap:"wrap",marginTop:14},
+  prevCard:{position:"relative",width:90,borderRadius:8,overflow:"hidden",border:"1px solid #334155"},
+  prevImg:{width:"100%",height:70,objectFit:"cover"},
+  prevPdf:{width:"100%",height:70,display:"flex",alignItems:"center",justifyContent:"center",background:"#7f1d1d",fontSize:13,fontWeight:700},
+  prevDel:{position:"absolute",top:2,right:2,background:"rgba(0,0,0,.7)",color:"#fff",border:"none",borderRadius:"50%",width:18,height:18,fontSize:9,cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center"},
+  prevName:{fontSize:9,padding:"2px 4px",color:"#64748b",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"},
+  primaryBtnFull:{width:"100%",marginTop:14,padding:"14px",background:"linear-gradient(135deg,#d97706,#b45309)",color:"#fff",border:"none",borderRadius:8,fontSize:15,fontWeight:700,cursor:"pointer",letterSpacing:.3},
+  errBox:{marginTop:12,padding:"10px 14px",background:"rgba(239,68,68,.1)",border:"1px solid rgba(239,68,68,.3)",borderRadius:8,color:"#fca5a5",fontSize:13},
+  stepsRow:{display:"flex",gap:8,flexWrap:"wrap"},
+  stepBox:{flex:"1 1 100px",textAlign:"center",padding:12,background:"rgba(0,0,0,.2)",borderRadius:8},
+  modal:{position:"fixed",inset:0,background:"rgba(0,0,0,.7)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:999,padding:20},
+  modalBox:{background:"#1e293b",borderRadius:12,padding:24,maxWidth:420,width:"100%",border:"1px solid #334155"},
+  label:{display:"block",fontSize:12,fontWeight:600,color:"#94a3b8",marginBottom:4},
+  input:{width:"100%",padding:"10px 12px",borderRadius:6,border:"1px solid #475569",background:"#0f172a",color:"#e2e8f0",fontSize:13,boxSizing:"border-box",outline:"none",marginBottom:4},
+  hint:{fontSize:11,color:"#64748b",margin:"0 0 8px"},
+  primaryBtn:{padding:"10px 20px",background:"#d97706",color:"#fff",border:"none",borderRadius:6,fontWeight:600,cursor:"pointer",fontSize:13},
+  ghostBtn:{padding:"10px 20px",background:"transparent",color:"#94a3b8",border:"1px solid #475569",borderRadius:6,fontWeight:500,cursor:"pointer",fontSize:13},
+  toolbar:{display:"flex",gap:6,marginBottom:12,flexWrap:"wrap"},
+  toolBtn:{padding:"7px 12px",background:"#1e293b",border:"1px solid #334155",borderRadius:6,color:"#cbd5e1",cursor:"pointer",fontSize:12,fontWeight:600},
+  infoBar:{display:"flex",gap:14,flexWrap:"wrap",padding:"10px 16px",background:"rgba(59,130,246,.08)",borderRadius:8,marginBottom:12,fontSize:13,color:"#93c5fd",alignItems:"center",border:"1px solid rgba(59,130,246,.15)"},
+  catCard:{background:"#1e293b",borderRadius:10,marginBottom:10,border:"1px solid #334155",overflow:"hidden"},
+  catHead:{display:"flex",alignItems:"center",gap:8,padding:"10px 14px",cursor:"pointer",background:"rgba(0,0,0,.2)",borderBottom:"1px solid #334155",userSelect:"none"},
+  catAmount:{fontSize:14,fontWeight:700,color:"#fbbf24",fontVariantNumeric:"tabular-nums",marginRight:4},
+  tbl:{width:"100%",borderCollapse:"collapse",fontSize:12},
+  tH:{padding:"6px 8px",background:"#0f172a",color:"#64748b",fontWeight:600,textAlign:"center",borderBottom:"1px solid #334155",fontSize:11,whiteSpace:"nowrap"},
+  tR:{borderBottom:"1px solid #1e293b"},
+  tC:{padding:"4px 6px",textAlign:"center",verticalAlign:"middle"},
+  tL:{padding:"4px 6px",textAlign:"left",verticalAlign:"middle"},
+  tR2:{padding:"4px 6px",textAlign:"right",verticalAlign:"middle",fontVariantNumeric:"tabular-nums"},
+  cI:{width:"100%",padding:"4px 6px",border:"1px solid #334155",borderRadius:4,fontSize:12,background:"#0f172a",color:"#e2e8f0",boxSizing:"border-box",outline:"none"},
+  cIS:{width:65,padding:"4px 6px",border:"1px solid #334155",borderRadius:4,fontSize:12,background:"#0f172a",color:"#e2e8f0",textAlign:"right",outline:"none"},
+  xBtn:{background:"rgba(239,68,68,.15)",border:"1px solid rgba(239,68,68,.3)",color:"#ef4444",borderRadius:4,cursor:"pointer",fontSize:10,padding:"2px 6px"},
+  addBtn:{width:"100%",padding:8,background:"transparent",border:"1px dashed #475569",color:"#64748b",cursor:"pointer",fontSize:12,fontWeight:600,borderTop:"none"},
+  summaryCard:{background:"#1e293b",borderRadius:12,padding:20,border:"1px solid #334155",marginBottom:12},
+  sumGrid:{display:"flex",flexDirection:"column",gap:2,marginBottom:16},
+  sumRow:{display:"flex",justifyContent:"space-between",padding:"6px 0",fontSize:13,color:"#cbd5e1"},
+  divider:{height:2,background:"#334155",margin:"6px 0"},
+  grandBox:{textAlign:"center",padding:20,background:"linear-gradient(135deg,#92400e,#78350f)",borderRadius:10,color:"#fff",marginBottom:14,boxShadow:"0 4px 20px rgba(245,158,11,.2)"},
+  formulaBox:{fontSize:12,color:"#94a3b8",padding:"12px 14px",background:"rgba(0,0,0,.3)",borderRadius:8,fontFamily:"monospace",lineHeight:1.7},
+  disclaimer:{fontSize:11,color:"#94a3b8",padding:"10px 14px",background:"rgba(245,158,11,.06)",borderRadius:8,border:"1px solid rgba(245,158,11,.15)",lineHeight:1.6,marginBottom:12},
+  footer:{textAlign:"center",padding:"16px",fontSize:10,color:"#475569",borderTop:"1px solid #1e293b"},
+};
+
+ReactDOM.render(<App />, document.getElementById("root"));
+</script>
+</body>
+</html>
